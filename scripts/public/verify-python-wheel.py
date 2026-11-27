@@ -13,6 +13,13 @@ import time
 import venv
 import zipfile
 
+# Seconds one smoke command may take. A first run unpacks the xz payload,
+# which under Rosetta takes minutes: v0.15.4 readiness 44759139013 measured
+# 168 s for the concurrent first CLI runs and 129 s for the first client
+# import, and v0.15.5 readiness 45983307608 exceeded 180 s on both, twice.
+# Natively the same unpack takes seconds.
+COMMAND_TIMEOUT = 900
+
 
 def verify(wheel_directory: Path, kind: str, version: str) -> None:
     """Check one staged wheel's metadata, then install it in a fresh venv and exercise it."""
@@ -59,7 +66,7 @@ def verify(wheel_directory: Path, kind: str, version: str) -> None:
 
         def run(command: list[str]) -> subprocess.CompletedProcess:
             result = subprocess.run(command, cwd=root, env=environment,
-                                    text=True, capture_output=True, timeout=180)
+                                    text=True, capture_output=True, timeout=COMMAND_TIMEOUT)
             assert result.returncode == 0, (
                 f"{command} exited {result.returncode}\n{result.stdout}\n{result.stderr}"
             )
@@ -180,7 +187,7 @@ def exercise_cli_launchers(root, scripts, python, launcher, environment, version
         package.chmod(0o555)
         try:
             check(subprocess.run([commands[0], "--version"], cwd=root, env=read_only, text=True,
-                                 capture_output=True, timeout=180, check=True), "read-only install")
+                                 capture_output=True, timeout=COMMAND_TIMEOUT, check=True), "read-only install")
         finally:
             package.chmod(0o755)
         cached = list(cache_home.glob("**/brokk-bifrost/bin-*/bifrost"))
@@ -192,7 +199,7 @@ def exercise_cli_launchers(root, scripts, python, launcher, environment, version
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                   for command in commands]
     for command, process in zip(commands, first_runs):
-        stdout, stderr = process.communicate(timeout=300)
+        stdout, stderr = process.communicate(timeout=COMMAND_TIMEOUT)
         assert process.returncode == 0, f"concurrent first run {command} exited {process.returncode}\n{stderr}"
         check(subprocess.CompletedProcess(command, 0, stdout, stderr), f"concurrent first run {command}")
     timings["concurrent_first_runs_seconds"] = round(time.monotonic() - started, 2)
